@@ -117,4 +117,26 @@ Renames the PPK files (`.MRK`, `.NAV`, `.OBS`, `.RTK`) of DJI M4E waypoint missi
 
 ---
 
+## ppk_pictures.py
+PPKs the pictures of DJI drone missions on Linux with [RTKLIB demo5](https://github.com/rtklibexplorer/RTKLIB) (the engine behind Emlid Studio), using the D-RTK 2 base logs (hourly RTCM3 `.DAT`) and IGS broadcast ephemerides. Writes one `<mission>_POS.txt` per mission in the DJI Terra format, readable by automate-metashape. Accuracies are the PPK standard deviations, and an extra last column gives the PPK quality (fix, float...) of each picture. A `<mission>_POS_info.txt` records the settings and the status of each flight. Results match Emlid Studio within a few mm.
+
+**Usage:**
+- ```bash
+  python ppk_pictures.py --base-logs /path/to/base_logs --base-pos LAT LON HEIGHT \
+      /path/to/mission_folder /path/to/folder_of_missions
+  ```
+  - `--base-pos`: geographic position of the base **antenna** (ellipsoidal height including the antenna height). The pictures are in the same CRS: WGS84, or NAD83(CSRS) if the base position is in NAD83(CSRS).
+  - `--input-crs` (default `4326`): EPSG code of that geographic CRS (e.g. `4617` for NAD83(CSRS)), written in the `_POS_info.txt`.
+  - `--output`: output folder (default: each mission folder). `--overwrite` replaces existing `_POS.txt` files.
+  - `--rtklib-dir` (default `~/opt/rtklib_demo5`, then `PATH`), `--jobs` (flights in parallel, default 4).
+- Requires internet access and Python packages `numpy`, `pyproj`.
+- Build RTKLIB demo5 once (no Linux release):
+  ```bash
+  git clone --depth 1 --branch v2.5.1 https://github.com/rtklibexplorer/RTKLIB.git ~/opt/rtklib_demo5
+  cd ~/opt/rtklib_demo5/app/consapp/rnx2rtkp/gcc && make LDLIBS=-lm
+  cd ~/opt/rtklib_demo5/app/consapp/convbin/gcc && make
+  ```
+
+---
+
 For more details, see comments in each script or contact the script author.
