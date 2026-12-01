@@ -139,4 +139,27 @@ PPKs the pictures of DJI drone missions on Linux with [RTKLIB demo5](https://git
 
 ---
 
+## fill_dsm_noise.py
+Removes noise from a DSM (e.g. drone flew into a cloud) and fills it from DSMs of other dates. Pixels above `--zmax` (and, with `--dtm`, more than `--chm-max` m above ground) are masked, then replaced by the mean of the reference DSMs, corrected for the offset measured around the mask. Writes `<dsm>_clean.cog.tif` and `<dsm>_fillmask.tif` (1 = filled; exclude from change analyses).
+
+**Usage:**
+- ```bash
+  python fill_dsm_noise.py 20260730_dsm.cog.tif --zmax 410 \
+      --refs 20260629_dsm.cog.tif 20260828_dsm.cog.tif --dtm 20260730_dtm.cog.tif --quicklook
+  ```
+- Set `--zmax` just above the highest real canopy. Other options: `--help`.
+- Requires GDAL, `numpy`, `scipy` (`matplotlib` for `--quicklook`), e.g. QGIS's `python-qgis.bat`.
+
+---
+
+## dsm_strips.py
+Makes a striped DSM for DJI Pilot 2 terrain follow: each flight line gets one constant elevation (median canopy in its strip, water ignored), so the drone holds a fixed altitude along each line. Line spacing and position are read from the route KMZ exported from Pilot 2. Writes a UTM GeoTIFF (to check), a WGS84 GeoTIFF (to import in Pilot 2) and a CSV of strip values.
+
+**Usage:**
+- Set the parameters at the top of the script (input DSM in a projected CRS, outputs, `ROUTE_KMZ`, `COURSE_ANGLE`, `WATER_MAX`...), then run `python dsm_strips.py`.
+- Resample a fine DSM to 2-5 m first (`gdalwarp -tr 2 2 -r average`).
+- Requires `numpy`, `rasterio`.
+
+---
+
 For more details, see comments in each script or contact the script author.
