@@ -445,6 +445,9 @@ def ppk_flight(flight, base_logs, base_pos, tools, ephemerides, tmp_root, geoid=
     run([tools['convbin'], '-r', 'rtcm3', '-tr', *logs[0][0].strftime('%Y/%m/%d %H:%M:%S').split(),
          '-v', '3.04', '-od', '-os', '-o', 'base.obs', '-n', 'base.nav', 'base.rtcm3'], work)
     base_start, base_end = rinex_time_span(os.path.join(work, 'base.obs'))
+    if base_end < start or base_start > end:
+        raise ValueError(f"base data ({base_start:%H:%M:%S}-{base_end:%H:%M:%S} GPS) does not overlap "
+                         f"the flight ({start:%H:%M:%S}-{end:%H:%M:%S} GPS)")
     nav_files = sorted({ephemerides.get(start.date()), ephemerides.get(end.date())})
 
     conf = os.path.join(work, 'ppk.conf')
@@ -498,29 +501,42 @@ def ppk_flight(flight, base_logs, base_pos, tools, ephemerides, tmp_root, geoid=
 
 def write_info(path, infos, base_pos, crs, geoid, base_height):
     """Write the _POS_info.txt of a mission: processing settings and solution status of every flight."""
+    ok = [info for info in infos if 'error' not in info]
     total = {}
-    for info in infos:
+    for info in ok:
         for q, n in info['counts'].items():
             total[q] = total.get(q, 0) + n
     width = max(len(info['name']) for info in infos)
     lines = [f"ppk_pictures.py run {datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC",
-             f"{infos[0]['program']} (rnx2rtkp, convbin)",
+             f"{ok[0]['program']} (rnx2rtkp, convbin)",
              f"Base position (antenna, {crs}): {base_pos[0]:.9f} {base_pos[1]:.9f} {base_pos[2]:.3f}"
              + (f" ({geoid.name}; ellipsoidal {base_height:.3f})" if geoid else " (ellipsoidal)"),
              f"Pictures CRS: {crs}, " + (f"orthometric heights ({geoid.name})" if geoid else "ellipsoidal heights"),
-             f"Ephemerides: {', '.join(sorted({e for info in infos for e in info['ephemerides']}))} (IGS, BKG)",
+             f"Ephemerides: {', '.join(sorted({e for info in ok for e in info['ephemerides']}))} (IGS, BKG)",
              f"Settings: {RTKLIB_SUMMARY}",
              "",
              f"{'Flight':<{width}}  Pictures   Fix  Float  Other  Base logs"]
     for info in infos:
+        if 'error' in info:
+            lines.append(f"{info['name']:<{width}}  FAILED: {info['error']}")
+            continue
         fix, float_ = info['counts'].get('fix', 0), info['counts'].get('float', 0)
         lines.append(f"{info['name']:<{width}}  {info['pictures']:>8}  {fix:>4}  {float_:>5}  "
                      f"{info['pictures'] - fix - float_:>5}  {', '.join(info['base_logs'])}")
         lines += [f"  Warning: {w}" for w in info['warnings']]
-    pictures = sum(info['pictures'] for info in infos)
+    pictures = sum(info['pictures'] for info in ok)
     lines += ["", f"Total: {pictures} pictures, " + ', '.join(f"{n} {q}" for q, n in total.items())]
     with open(path, 'w', encoding='utf-8') as f:
         f.write('\n'.join(lines) + '\n')
+
+
+def try_flight(flight, *args):
+    """ppk_flight, but a failed flight gives no rows and its error, so the other flights are still written."""
+    try:
+        return ppk_flight(flight, *args)
+    except Exception as e:
+        name = os.path.basename(flight)
+        return [], f"{name}: FAILED: {e}", {'name': name, 'error': str(e)}
 
 
 def ppk_mission(mission, flights, base_logs, base_pos, crs, geoid, tools, output_dir, overwrite, jobs):
@@ -536,8 +552,10 @@ def ppk_mission(mission, flights, base_logs, base_pos, crs, geoid, tools, output
     with tempfile.TemporaryDirectory(prefix='ppk_pictures_') as tmp_root:
         ephemerides = Ephemerides(tmp_root)
         with ThreadPoolExecutor(max_workers=jobs) as pool:
-            results = list(pool.map(lambda f: ppk_flight(f, base_logs, processing_pos, tools, ephemerides, tmp_root, geoid),
+            results = list(pool.map(lambda f: try_flight(f, base_logs, processing_pos, tools, ephemerides, tmp_root, geoid),
                                     flights))
+    if all('error' in info for _, _, info in results):
+        raise RuntimeError('; '.join(message for _, message, _ in results))
 
     rows = [row for flight_rows, _, _ in results for row in flight_rows]
     os.makedirs(os.path.dirname(output), exist_ok=True)
