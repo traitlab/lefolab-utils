@@ -24,13 +24,17 @@ An extra last column, PPK Quality, gives the solution status of each picture (fi
 A <mission>_POS_info.txt next to it records the processing settings and the status of each flight.
 
 The positions are relative to the base, so the pictures are in the CRS of the base position:
-WGS84 by default, or e.g. NAD83(CSRS) with a NAD83(CSRS) base position (geographic coordinates
-and ellipsoidal height in both cases). --input-crs only labels it in the _POS_info.txt.
+WGS84 by default, or e.g. NAD83(CSRS) with a NAD83(CSRS) base position (geographic coordinates).
+--input-crs only labels it in the _POS_info.txt. Heights are ellipsoidal, unless --vertical-crs
+is given (e.g. 9245, CGVD2013a(2010), geoid model CGG2013a): the base height is then orthometric in this vertical
+CRS, converted to ellipsoidal for the processing, and the picture heights are converted back to
+orthometric with the geoid model at each picture (grid downloaded by PROJ if needed).
 
 Usage:
   python ppk_pictures.py \\
       --base-logs /path/to/base_logs \\
-      --base-pos -45.5572 -73.5558 10.000 \\
+      --base-pos 45.5572 -73.5558 10.000 \\
+      [--input-crs 4617 --vertical-crs 9245] [--output /path/to/output_folder] \\
       /path/to/mission_folder /path/to/folder_of_missions
 """
 
@@ -64,7 +68,7 @@ BASE_MARGIN = timedelta(minutes=10)
 MAX_INTERP_GAP = 1.0
 
 BASE_LOG_PATTERN = re.compile(r'^RTK\d+_(\d{12})_.*\.DAT$', re.IGNORECASE)
-PICTURE_PATTERN = re.compile(r'^DJI_\d{14}_(\d{4})_.*\.JPG$', re.IGNORECASE)
+PICTURE_PATTERN = re.compile(r'^DJI_\d{14}_(\d{4})(_.*)?\.JPG$', re.IGNORECASE)
 XMP_TAGS = ['GimbalYawDegree', 'GimbalPitchDegree', 'GimbalRollDegree']
 
 # DJI Terra columns, plus PPK Quality (ignored by Metashape, which reads the columns by number).
@@ -391,13 +395,39 @@ class Ephemerides:
             return self.files[date]
 
 
+class Geoid:
+    """Orthometric <-> ellipsoidal heights of a geographic CRS with a vertical CRS (geoid grid)."""
+
+    def __init__(self, horizontal_epsg, vertical_epsg):
+        pyproj.network.set_network_enabled(True)
+        ellipsoidal = pyproj.CRS.from_epsg(horizontal_epsg).to_3d()
+        compound = pyproj.CRS.from_user_input(f"EPSG:{horizontal_epsg}+{vertical_epsg}")
+        self.name = compound.sub_crs_list[1].name
+        self.to_orthometric = pyproj.Transformer.from_crs(ellipsoidal, compound, always_xy=True, only_best=True)
+        self.to_ellipsoidal = pyproj.Transformer.from_crs(compound, ellipsoidal, always_xy=True, only_best=True)
+        self.lock = threading.Lock()  # pyproj transformers are not thread safe
+
+    def _height(self, transformer, lat, lon, h):
+        with self.lock:
+            height = transformer.transform(lon, lat, h)[2]
+        if not np.isfinite(height) or abs(height - h) > 200:
+            raise RuntimeError(f"Geoid model of {self.name} not available at {lat}, {lon}")
+        return float(height)
+
+    def orthometric(self, lat, lon, h):
+        return self._height(self.to_orthometric, lat, lon, h)
+
+    def ellipsoidal(self, lat, lon, h):
+        return self._height(self.to_ellipsoidal, lat, lon, h)
+
+
 def run(cmd, cwd):
     result = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if result.returncode != 0:
         raise RuntimeError(f"{os.path.basename(cmd[0])} failed: {result.stderr[-500:]}")
 
 
-def ppk_flight(flight, base_logs, base_pos, tools, ephemerides, tmp_root):
+def ppk_flight(flight, base_logs, base_pos, tools, ephemerides, tmp_root, geoid=None):
     """PPK a flight folder; return (rows of the _POS.txt, summary message, info for the _POS_info.txt)."""
     name = os.path.basename(flight)
     mrk, obs = flight_files(flight)
@@ -440,6 +470,8 @@ def ppk_flight(flight, base_logs, base_pos, tools, ephemerides, tmp_root):
             continue
         lat, lon, h, q, sdn, sde, sdu = solution
         lat, lon, h = (float(x) for x in apply_offset(lat, lon, h, n, e, v))
+        if geoid:
+            h = geoid.orthometric(lat, lon, h)
         path = os.path.join(flight, picture)
         yaw, pitch, roll = read_gimbal(path)
         rows.append(f"{path},{lat!r},{lon!r},{h!r},{yaw:g},{pitch:g},{roll:g},"
@@ -464,7 +496,7 @@ def ppk_flight(flight, base_logs, base_pos, tools, ephemerides, tmp_root):
     return rows, message, info
 
 
-def write_info(path, infos, base_pos, crs):
+def write_info(path, infos, base_pos, crs, geoid, base_height):
     """Write the _POS_info.txt of a mission: processing settings and solution status of every flight."""
     total = {}
     for info in infos:
@@ -473,8 +505,9 @@ def write_info(path, infos, base_pos, crs):
     width = max(len(info['name']) for info in infos)
     lines = [f"ppk_pictures.py run {datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC",
              f"{infos[0]['program']} (rnx2rtkp, convbin)",
-             f"Base position (antenna, {crs}): {base_pos[0]:.9f} {base_pos[1]:.9f} {base_pos[2]:.3f}",
-             f"Pictures CRS: {crs}, ellipsoidal heights",
+             f"Base position (antenna, {crs}): {base_pos[0]:.9f} {base_pos[1]:.9f} {base_pos[2]:.3f}"
+             + (f" ({geoid.name}; ellipsoidal {base_height:.3f})" if geoid else " (ellipsoidal)"),
+             f"Pictures CRS: {crs}, " + (f"orthometric heights ({geoid.name})" if geoid else "ellipsoidal heights"),
              f"Ephemerides: {', '.join(sorted({e for info in infos for e in info['ephemerides']}))} (IGS, BKG)",
              f"Settings: {RTKLIB_SUMMARY}",
              "",
@@ -490,17 +523,20 @@ def write_info(path, infos, base_pos, crs):
         f.write('\n'.join(lines) + '\n')
 
 
-def ppk_mission(mission, flights, base_logs, base_pos, crs, tools, output_dir, overwrite, jobs):
+def ppk_mission(mission, flights, base_logs, base_pos, crs, geoid, tools, output_dir, overwrite, jobs):
     name = os.path.basename(mission)
     output = os.path.join(output_dir or mission, f"{name}_POS.txt")
     info_output = os.path.join(output_dir or mission, f"{name}_POS_info.txt")
     if os.path.exists(output) and not overwrite:
         return f"{output} already exists, skipped (use --overwrite to replace it)"
 
+    # Base height used by RTKLIB: ellipsoidal.
+    base_height = geoid.ellipsoidal(*base_pos) if geoid else base_pos[2]
+    processing_pos = (base_pos[0], base_pos[1], base_height)
     with tempfile.TemporaryDirectory(prefix='ppk_pictures_') as tmp_root:
         ephemerides = Ephemerides(tmp_root)
         with ThreadPoolExecutor(max_workers=jobs) as pool:
-            results = list(pool.map(lambda f: ppk_flight(f, base_logs, base_pos, tools, ephemerides, tmp_root),
+            results = list(pool.map(lambda f: ppk_flight(f, base_logs, processing_pos, tools, ephemerides, tmp_root, geoid),
                                     flights))
 
     rows = [row for flight_rows, _, _ in results for row in flight_rows]
@@ -510,7 +546,7 @@ def ppk_mission(mission, flights, base_logs, base_pos, crs, tools, output_dir, o
         f.write(POS_HEADER + '\n')
         for row in rows:
             f.write(row + '\n')
-    write_info(info_output, [info for _, _, info in results], base_pos, crs)
+    write_info(info_output, [info for _, _, info in results], base_pos, crs, geoid, base_height)
     return '\n'.join([f"{name}:"] + [f"  {message}".replace('\n', '\n  ') for _, message, _ in results]
                      + [f"  {len(rows)} pictures written to {output}"])
 
@@ -520,10 +556,14 @@ def main():
     parser.add_argument("folders", nargs="+", help="mission folders, or folders of missions (searched recursively)")
     parser.add_argument("--base-logs", required=True, help="folder of the base station RTCM3 .DAT logs")
     parser.add_argument("--base-pos", nargs=3, type=float, required=True, metavar=("LAT", "LON", "HEIGHT"),
-                        help="base antenna position (latitude, longitude, ellipsoidal height of the antenna)")
+                        help="base antenna position (latitude, longitude, height of the antenna: ellipsoidal, "
+                             "or orthometric with --vertical-crs)")
     parser.add_argument("--input-crs", type=int, default=4326,
                         help="geographic CRS of --base-pos, and so of the pictures, written in the "
                              "_POS_info.txt (e.g. 4617 for NAD83(CSRS); default: 4326, WGS84)")
+    parser.add_argument("--vertical-crs", type=int,
+                        help="vertical CRS of the --base-pos height and of the picture heights (e.g. 9245 for "
+                             "CGVD2013a(2010)); default: ellipsoidal heights")
     parser.add_argument("--output", help="output folder of the _POS.txt files (default: each mission folder)")
     parser.add_argument("--overwrite", action="store_true", help="replace existing _POS.txt files")
     parser.add_argument("--rtklib-dir", default=os.path.expanduser("~/opt/rtklib_demo5"),
@@ -536,6 +576,13 @@ def main():
     if not input_crs.is_geographic:
         sys.exit(f"--input-crs {args.input_crs} ({input_crs.name}) is not a geographic CRS")
     crs = f"EPSG:{args.input_crs} ({input_crs.name})"
+    geoid = None
+    if args.vertical_crs:
+        try:
+            geoid = Geoid(args.input_crs, args.vertical_crs)
+            geoid.ellipsoidal(*args.base_pos)
+        except Exception as e:
+            sys.exit(f"--vertical-crs {args.vertical_crs}: {e}")
     tools = {name: find_rtklib_tool(name, args.rtklib_dir) for name in ('rnx2rtkp', 'convbin')}
     base_logs = list_base_logs(args.base_logs)
     if not base_logs:
@@ -546,7 +593,7 @@ def main():
 
     for mission, flights in sorted(missions.items()):
         try:
-            print(ppk_mission(mission, flights, base_logs, args.base_pos, crs, tools,
+            print(ppk_mission(mission, flights, base_logs, args.base_pos, crs, geoid, tools,
                               args.output, args.overwrite, args.jobs))
         except Exception as e:
             print(f"Failed to process mission: {mission} : {e}", file=sys.stderr)
