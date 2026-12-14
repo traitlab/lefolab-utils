@@ -152,6 +152,24 @@ Removes noise from a DSM (e.g. drone flew into a cloud) and fills it from DSMs o
 
 ---
 
+## dem_ortho_to_ellipsoidal.py
+Makes a DEM for DJI terrain follow from the Forêt Ouverte lidar products ("Produits dérivés issus du lidar": `MNT_<feuillet>.tif` + `MHC_<feuillet>.tif`): DSM = MNT + MHC (default) or DTM = MNT only (`--dtm`), cropped to the AOI + `--buffer`, merged over several feuillets, converted from orthometric (CGVD28, HTv2.0) to ellipsoidal heights **with the geoid grid at every pixel** (instead of a single N from GPS-H), and written in EPSG:4326 (required by DJI Pilot 2), or in a projected CRS with `--project` for other software. Prints the largest difference between tiles where they overlap, and the range of N over the area.
+
+**Usage:**
+- ```bash
+  # downloaded feuillet folders (or MNT_/MHC_ files)
+  python dem_ortho_to_ellipsoidal.py lidar/32G08NE lidar/32G08SE --aoi aoi.gpkg --buffer 200 -o dsm_ellips_4326.tif
+  # or feuillet codes: only the AOI window is read from the MFFP server
+  python dem_ortho_to_ellipsoidal.py 32G08NE 32G08SE --aoi aoi.gpkg -o dsm_ellips_4326.tif
+  # DTM (MNT only, MHC not read)
+  python dem_ortho_to_ellipsoidal.py 32G08NE 32G08SE --dtm --aoi aoi.gpkg -o dtm_ellips_4326.tif
+  ```
+- `--overlap mean|max|first` (default mean), `--res` (m), `--save-ortho` (merged orthometric DEM, to check in QGIS), `--target-crs EPSG:4617` for NAD83(CSRS) ellipsoidal heights, `--project` (UTM zone of the AOI on the `--target-crs` datum, e.g. EPSG:32618) or `--project EPSG:2950` (any projected CRS; heights ellipsoidal on its datum), `--vertical-crs EPSG:6647` for CGVD2013 inputs (e.g. HRDEM). Other options: `--help`.
+- The geoid grid (`ca_nrc_HT2_1997.tif`) is downloaded by PROJ if needed; the script stops if it is not available.
+- Requires GDAL Python bindings and `numpy`.
+
+---
+
 ## dsm_strips.py
 Makes a striped DSM for DJI Pilot 2 terrain follow: each flight line gets one constant elevation (median canopy in its strip, water ignored), so the drone holds a fixed altitude along each line. Line spacing and position are read from the route KMZ exported from Pilot 2. Writes a UTM GeoTIFF (to check), a WGS84 GeoTIFF (to import in Pilot 2) and a CSV of strip values.
 
